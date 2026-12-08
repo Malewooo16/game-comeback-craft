@@ -568,7 +568,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
               <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-transparent via-gold/50 to-transparent" />
               <label className="text-gold/40 text-[9px] font-black block mb-6 md:mb-8 uppercase tracking-[4px]">Create Room</label>
               
-              <div className="flex gap-2 md:gap-3 justify-center mb-6 md:gap-8">
+              <div className="flex gap-2 md:gap-3 justify-center mb-6">
                 {[2, 3, 4].map(n => (
                   <button
                     key={n}
