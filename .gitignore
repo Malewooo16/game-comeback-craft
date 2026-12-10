@@ -26,3 +26,7 @@ dist-ssr
 b4
 
 .env
+
+
+*.test.ts
+*.test.tsx

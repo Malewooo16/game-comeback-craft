@@ -17,106 +17,102 @@ interface GameStartConfig {
 }
 
 const Index = () => {
-  const { code } = useParams<{ code?: string }>();
+  const { code, gameId: routeGameId } = useParams<{ code?: string; gameId?: string }>();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user, loading } = useAuth();
+  const legacyGameId = searchParams.get('gameId');
   const [currentPage, setCurrentPage] = useState<GamePage>('modeSelect');
   const [gameConfig, setGameConfig] = useState<GameStartConfig | null>(null);
   const [initialLobby, setInitialLobby] = useState<any>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(true);
+  const [menuRequested, setMenuRequested] = useState(false);
 
-  // Handle game start from URL params (for rematch and direct joins)
+  // Game URLs restore directly. Invite URLs always target their own lobby.
   useEffect(() => {
-    const gameId = searchParams.get('gameId');
-    const playerId = searchParams.get('playerId');
-    const isRematch = searchParams.get('rematch');
-    
-    if (gameId && playerId) {
-      const pId = parseInt(playerId, 10);
-      console.log('[Index] URL params detected. Starting game:', gameId, 'playerId:', pId);
-      
-      const startMPGame = () => {
-        setGameConfig({ 
-          mode: 'multiplayer', 
-          gameId, 
-          playerId: pId 
-        });
-        setCurrentPage('game');
-        setIsSyncing(false);
-      };
-
-      if (isRematch) {
-        setIsSyncing(true);
-        // Short delay to ensure server state is ready and provide "syncing" feel
-        const timer = setTimeout(startMPGame, 1000);
-        return () => clearTimeout(timer);
-      } else {
-        startMPGame();
-      }
-    }
-  }, [searchParams]);
-
-  // Redirect to login if not authenticated
-  useEffect(() => {
-    if (!loading && !user) {
-      console.log('[Index] No user detected, redirecting to login');
+    if (loading) return;
+    if (!user) {
       navigate('/login');
+      return;
     }
-  }, [user, loading, navigate]);
 
-  // Handle join link and auto-restore active session
-  useEffect(() => {
-    if (user && !loading) {
-      console.log('[Index] User detected, checking for active sessions...', user.id);
-      
-      if (code) {
-        console.log('[Index] Join code detected, going to MP lobby');
-        setCurrentPage('multiplayerLobby');
-      } else {
-        setIsSyncing(true);
-        // Check for active session
-        fetch(`${import.meta.env.VITE_SERVER_URL || 'http://localhost:3001'}/api/lobbies/me/active`, {
-          headers: {
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
-          }
-        })
+    const gameId = routeGameId || legacyGameId;
+    if (menuRequested && !gameId && !code) {
+      setIsSyncing(false);
+      return;
+    }
+    if (gameId) {
+      setGameConfig({ mode: 'multiplayer', gameId, playerId: user.id });
+      setCurrentPage('game');
+      setIsSyncing(false);
+      if (!routeGameId) navigate(`/game/${encodeURIComponent(gameId)}`, { replace: true });
+      return;
+    }
+
+    if (code) {
+      let cancelled = false;
+      setIsSyncing(true);
+      fetch(`${import.meta.env.VITE_SERVER_URL || 'http://localhost:3001'}/api/lobbies/code/${encodeURIComponent(code)}`, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` },
+      })
         .then(res => {
-          if (!res.ok) throw new Error('Failed to fetch active lobby');
+          if (!res.ok) throw new Error('Invite room not found');
           return res.json();
         })
         .then(lobby => {
-          if (lobby) {
-            console.log('[Index] Found session:', lobby.status, 'GameId:', lobby.gameId);
-            if (lobby.status === 'active' && lobby.gameId) {
-              const myPlayer = lobby.players.find((p: any) => p.id === user.id);
-              if (myPlayer) {
-                console.log('[Index] Auto-restoring active game:', lobby.gameId);
-                setGameConfig({ mode: 'multiplayer', gameId: lobby.gameId, playerId: myPlayer.id });
-                setCurrentPage('game');
-              } else {
-                console.warn('[Index] Active lobby found but user not in players list?');
-              }
-            } 
-            // else if (lobby.status === 'waiting') {
-            //   console.log('[Index] Found waiting lobby, pre-loading but staying on hub');
-            //   setInitialLobby(lobby);
-            // }
+          if (cancelled) return;
+          const isMember = lobby.players?.some((player: { id: number }) => player.id === user.id);
+          if (isMember && lobby.status === 'active' && lobby.gameId) {
+            setGameConfig({ mode: 'multiplayer', gameId: lobby.gameId, playerId: user.id });
+            setCurrentPage('game');
+            navigate(`/game/${encodeURIComponent(lobby.gameId)}`, { replace: true });
           } else {
-            console.log('[Index] No active session found');
+            setInitialLobby(isMember && lobby.status === 'waiting' ? lobby : null);
+            setCurrentPage('multiplayerLobby');
           }
         })
-        .catch(err => console.error('[Index] Error checking active lobby:', err))
+        .catch(error => {
+          if (cancelled) return;
+          console.error('[Index] Failed to resolve invite:', error);
+          setCurrentPage('multiplayerLobby');
+        })
         .finally(() => {
-          // Add a small delay for the "cool card animation" effect
-          setTimeout(() => setIsSyncing(false), 800);
+          if (!cancelled) setIsSyncing(false);
         });
-      }
-    } else if (!user && !loading && code) {
-      console.log('[Index] Join code but no user, redirecting to login');
-      navigate('/login');
+      return () => { cancelled = true; };
     }
-  }, [code, user, loading, navigate]);
+
+    let cancelled = false;
+    setIsSyncing(true);
+    fetch(`${import.meta.env.VITE_SERVER_URL || 'http://localhost:3001'}/api/lobbies/me/active`, {
+      headers: { Authorization: `Bearer ${localStorage.getItem('token')}` },
+    })
+      .then(res => {
+        if (!res.ok) throw new Error('Failed to fetch active lobby');
+        return res.json();
+      })
+      .then(lobby => {
+        if (cancelled) return;
+        const inLobby = lobby?.players?.some((player: { id: number }) => player.id === user.id);
+        const dismissedGameId = sessionStorage.getItem(`lastCard:menu:${user.id}`);
+        if (lobby?.status === 'active' && lobby.gameId && inLobby && lobby.gameId !== dismissedGameId) {
+          setGameConfig({ mode: 'multiplayer', gameId: lobby.gameId, playerId: user.id });
+          setCurrentPage('game');
+          navigate(`/game/${encodeURIComponent(lobby.gameId)}`, { replace: true });
+        } else {
+          setCurrentPage(code ? 'multiplayerLobby' : 'modeSelect');
+        }
+      })
+      .catch(error => {
+        if (cancelled) return;
+        console.error('[Index] Failed to restore active game:', error);
+        setCurrentPage(code ? 'multiplayerLobby' : 'modeSelect');
+      })
+      .finally(() => {
+        if (!cancelled) setIsSyncing(false);
+      });
+    return () => { cancelled = true; };
+  }, [code, legacyGameId, routeGameId, user?.id, loading, menuRequested, navigate]);
 
   const handleModeSelect = (mode: 'local' | 'multiplayer' | 'leaderboard') => {
     if (mode === 'local') {
@@ -138,14 +134,22 @@ const Index = () => {
   };
 
   const handleMultiplayerGameStart = (gameId: string, playerId: number) => {
+    sessionStorage.removeItem(`lastCard:menu:${playerId}`);
+    setMenuRequested(false);
     setGameConfig({ mode: 'multiplayer', gameId, playerId });
     setCurrentPage('game');
+    navigate(`/game/${encodeURIComponent(gameId)}`, { replace: true });
   };
 
   const handleBackToMode = () => {
+    if (gameConfig?.mode === 'multiplayer' && gameConfig.gameId && user) {
+      sessionStorage.setItem(`lastCard:menu:${user.id}`, gameConfig.gameId);
+    }
+    setMenuRequested(true);
     setCurrentPage('modeSelect');
     setGameConfig(null);
     setInitialLobby(null);
+    navigate('/', { replace: true });
   };
 
   if (isSyncing) {

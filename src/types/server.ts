@@ -30,6 +30,8 @@ export interface Player {
   lastCalled: boolean;
   victoryDrawPending: boolean;
   victoryWild?: boolean;
+  isEliminated?: boolean;
+  points?: number;
 }
 
 export interface GameState {
@@ -40,6 +42,7 @@ export interface GameState {
   turnIndex: number;
   dir: number;
   pending: number;
+  skipsPending: number;
   offset: number;
   over: boolean;
   jokerPrev: Card | null;
@@ -51,6 +54,10 @@ export interface GameState {
   gameMode: 'local' | 'multiplayer';
   createdAt: number;
   updatedAt: number;
+  lastActionMessage?: string;
+  lastActionPlayerId?: number;
+  lastActionId?: string;
+  version?: number;
 }
 
 export interface GameMove {
@@ -60,6 +67,7 @@ export interface GameMove {
   payload: unknown;
   timestamp: number;
   clientSequence: number;
+  actionId?: string;
 }
 
 export interface GameMoveResponse {

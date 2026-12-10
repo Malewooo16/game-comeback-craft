@@ -44,7 +44,12 @@ const MultiplayerGameView = ({ config, onBackToMode }: { config: { gameId: strin
       <div className="w-screen h-screen flex items-center justify-center bg-gradient-to-br from-slate-900 to-slate-800">
         <div className="text-center">
           <div className="text-4xl mb-4">🎮</div>
-          <p className="text-foreground text-lg italic tracking-widest uppercase opacity-50">Syncing with table...</p>
+          <p className="text-foreground text-lg italic tracking-widest uppercase opacity-50">{multiGame.statusMsg}</p>
+          {multiGame.statusMsg === 'Failed to connect to server' && (
+            <button className="mt-4 rounded-lg bg-emerald-600 px-5 py-2 text-white" onClick={() => window.location.reload()}>
+              Retry connection
+            </button>
+          )}
         </div>
       </div>
     );
@@ -133,9 +138,9 @@ interface GameUIProps {
   statusMsg: string;
   modal: any;
   setModal: (m: any) => void;
-  playCard: (i: number) => void;
+  playCard: (i: number, cardId?: string) => void;
   playStack: () => void;
-  undoStackCard: (i: number) => void;
+  undoStackCard: (i: number, cardId?: string) => void;
   drawCard: () => void;
   callLastCard: () => void;
   rotateHand: (d: number) => void;
@@ -180,8 +185,7 @@ const GameUI = ({
   
   // Logical turn state (for rendering visibility/highlights)
   const isMyTurn = G.turnIndex === localPlayerIndex && !G.over && !isEliminated;
-  // Interaction state (No longer blocks on isPending to allow rapid moves)
-  const isInteractionEnabled = isMyTurn && !isGameOver;
+  const isInteractionEnabled = isMyTurn && !isGameOver && !isPending;
   
   // Handle draw with animation
   const handleDraw = () => {
@@ -192,9 +196,8 @@ const GameUI = ({
     setDrawnCard(randomCard);
     setIsAnimatingDraw(true);
     
-    // Trigger actual draw after brief delay
+    drawCard();
     setTimeout(() => {
-      drawCard();
       setIsAnimatingDraw(false);
       setDrawnCard(null);
     }, 300);
@@ -381,7 +384,7 @@ const GameUI = ({
             <div className="relative flex items-center justify-center min-w-[180px] min-h-[110px]">
               {isMyTurn && G.stack?.map((c: Card, i: number) => (
                 <div key={c.id}
-                  onClick={() => isInteractionEnabled && undoStackCard(i)}
+                  onClick={() => isInteractionEnabled && undoStackCard(i, c.id)}
                   className={`absolute transition-all duration-300 ${isInteractionEnabled ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'} ${i === G.stack.length - 1 ? 'drop-shadow-[0_0_12px_hsl(var(--gold)/0.9)] z-[100]' : ''}`}
                   style={{ 
                     transform: `translateX(${(i - (G.stack.length - 1) / 2) * 30}px) rotate(${(i - (G.stack.length - 1) / 2) * 8}deg)` 
@@ -438,11 +441,11 @@ const GameUI = ({
             {handCards.map(({ card, realIndex }, i) => {
               const angle = aStart + step * i;
               const lift = Math.abs(angle) * 0.4;
-              const isActive = isMyTurn && gameManager.isPlayable(card);
+              const isActive = isInteractionEnabled && gameManager.isPlayable(card);
 
               return (
                 <div key={card.id}
-                  onClick={() => isInteractionEnabled && playCard(realIndex)}
+                  onClick={() => isInteractionEnabled && playCard(realIndex, card.id)}
                   className={`absolute bottom-0 origin-bottom transition-all duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] ${isActive ? (isInteractionEnabled ? 'cursor-pointer hover:brightness-110' : 'cursor-wait') : 'grayscale-[50%] brightness-[0.65] cursor-not-allowed'}`}
                   style={{
                     left: `calc(50% + ${(i - (handCards.length - 1) / 2) * (isMobile ? 35 : 50)}px)`,
@@ -483,6 +486,7 @@ const GameUI = ({
         {/* Last Card button */}
         {canLC && (
           <button onClick={callLastCard}
+            disabled={isPending}
             className="absolute bottom-[140px] md:bottom-[52px] right-3 md:right-5 bg-gradient-to-br from-game-red to-red-900 border-2 border-red-400/40 text-white font-display text-xs md:text-sm font-bold px-3 md:px-4 py-2 rounded-lg tracking-wider uppercase z-[25] shadow-[0_4px_16px_rgba(204,34,34,0.4)] hover:scale-105 transition-transform animate-bounce">
             Last Card!
           </button>

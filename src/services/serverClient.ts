@@ -95,23 +95,19 @@ export class ServerClient {
 
         this.channel.bind('pusher:subscription_succeeded', () => {
           console.log('[ServerClient] Subscribed to game channel successfully');
-
-          // Notify server of connection
-          this.notifyConnect().then(() => {
-            // Fetch initial state
-            this.fetchGameState(gameId).then(resolve).catch(reject);
-          });
+          void this.notifyConnect();
         });
 
         this.channel.bind('pusher:subscription_error', (error: any) => {
           console.error('[ServerClient] Subscription error:', error);
-          reject(new Error(`Pusher subscription failed: ${error.message || error}`));
+          // REST state sync continues while the realtime channel reconnects.
         });
 
         // Handle Pusher errors
         this.pusher.connection.bind('error', (error: any) => {
           console.error('[ServerClient] Pusher connection error:', error);
         });
+        this.fetchGameState(gameId).then(resolve).catch(reject);
       } catch (error) {
         console.error('[ServerClient] Initialization error:', error);
         reject(error);
@@ -125,15 +121,13 @@ export class ServerClient {
   private async fetchGameState(gameId: string): Promise<GameState> {
     try {
       const response = await fetch(`${this.config.serverUrl}/api/games/${gameId}/state`);
-      if (!response.ok) {
-        console.warn(`[ServerClient] Initial state fetch failed (${response.status}), using default state`);
-        return this.createDefaultGameState(gameId);
-      }
+      if (!response.ok) throw new Error(`Game state unavailable (${response.status})`);
       const data = await response.json();
-      return data.state || this.createDefaultGameState(gameId);
+      if (!data.state?.players?.length) throw new Error('Game has not started');
+      return data.state;
     } catch (err) {
-      console.warn('[ServerClient] Failed to fetch initial state:', err);
-      return this.createDefaultGameState(gameId);
+      console.error('[ServerClient] Failed to fetch initial state:', err);
+      throw err;
     }
   }
 
@@ -152,6 +146,7 @@ export class ServerClient {
       oppStack: [],
       offset: 0,
       pending: 0,
+      skipsPending: 0,
       over: false,
       jokerPrev: null,
       jokerOnTop: false,
@@ -188,7 +183,7 @@ export class ServerClient {
   /**
    * Send a game move
    */
-  async sendMove(move: GameMove): Promise<void> {
+  async sendMove(move: GameMove): Promise<GameState> {
     if (!this.gameId) {
       throw new Error('Not connected to game');
     }
@@ -203,6 +198,10 @@ export class ServerClient {
       const errorData = await response.json();
       throw new Error(errorData.message || 'Move failed');
     }
+    const result = await response.json();
+    if (!result.state) throw new Error('Move response had no state');
+    this.emitGameState(result.state);
+    return result.state;
   }
 
   /**
@@ -219,6 +218,10 @@ export class ServerClient {
     }
     const data = await response.json();
     return data.state;
+  }
+
+  emitGameState(state: GameState): void {
+    this.emit('game-state', state);
   }
 
   /**
@@ -256,26 +259,26 @@ export class ServerClient {
    * Disconnect from Pusher
    */
   async disconnect(): Promise<void> {
-    if (this.gameId && this.playerId) {
+    const gameId = this.gameId;
+    const playerId = this.playerId;
+    const pusher = this.pusher;
+    if (this.channel && gameId) pusher?.unsubscribe(`game-${gameId}`);
+    pusher?.disconnect();
+    this.channel = null;
+    this.pusher = null;
+    this.gameId = null;
+    this.playerId = null;
+
+    if (gameId && playerId !== null) {
       try {
-        await fetch(`${this.config.serverUrl}/api/games/${this.gameId}/disconnect`, {
+        await fetch(`${this.config.serverUrl}/api/games/${gameId}/disconnect`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ playerId: this.playerId }),
+          body: JSON.stringify({ playerId }),
         });
       } catch (err) {
         console.error('Error notifying disconnect:', err);
       }
-    }
-
-    if (this.channel) {
-      this.pusher?.unsubscribe(`game-${this.gameId}`);
-      this.channel = null;
-    }
-
-    if (this.pusher) {
-      this.pusher.disconnect();
-      this.pusher = null;
     }
 
     console.log('[ServerClient] Disconnected from server');

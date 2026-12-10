@@ -3,7 +3,8 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { getServerClient } from '../services/serverClient';
 import { GameState, Card, Player } from '../game/gameState';
 import * as rules from '../game/gameRules';
-import { ServerMessage } from '@/types/server';
+import { previewCardPlay, previewStackCommit, previewStackUndo } from '../game/stackPreview';
+import { GameMove, ServerMessage } from '@/types/server';
 
 export interface ServerMultiplayerGameConfig {
   gameId: string;
@@ -24,10 +25,39 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
   const [pendingRematchOpponent, setPendingRematchOpponent] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>();
   const moveSequence = useRef(0);
-  const lastActionIdRef = useRef<string | null>(null);
-  const serverVersionRef = useRef<number>(0);
-  const clientVersionRef = useRef<number>(0);
   const lastProcessedServerVersion = useRef<number>(-1);
+  const moveInFlight = useRef(false);
+  const confirmedStateRef = useRef<GameState | null>(null);
+  const displayedStateRef = useRef<GameState | null>(null);
+  const pendingPreviewsRef = useRef<Array<{
+    actionId: string;
+    apply: (confirmed: GameState) => GameState | null;
+    completesTurn: boolean;
+  }>>([]);
+  const stackQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const stackQueueGenerationRef = useRef(0);
+
+  const renderPending = useCallback((confirmed: GameState) => {
+    const displayed = pendingPreviewsRef.current.reduce(
+      (current, preview) => preview.apply(current) ?? current,
+      confirmed,
+    );
+    displayedStateRef.current = displayed;
+    setState(displayed);
+    return displayed;
+  }, []);
+
+  const showStackPreview = useCallback((actionId: string, apply: (confirmed: GameState) => GameState | null, completesTurn = false) => {
+    pendingPreviewsRef.current.push({ actionId, apply, completesTurn });
+    if (confirmedStateRef.current) renderPending(confirmedStateRef.current);
+  }, [renderPending]);
+
+  const clearStackPreview = useCallback((actionId: string) => {
+    const index = pendingPreviewsRef.current.findIndex(preview => preview.actionId === actionId);
+    if (index < 0) return;
+    pendingPreviewsRef.current.splice(index, 1);
+    if (confirmedStateRef.current) renderPending(confirmedStateRef.current);
+  }, [renderPending]);
   
   // Animation triggers - consumed when shown
   const [animTriggers, setAnimTriggers] = useState<{
@@ -37,106 +67,21 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
     penaltyApplied?: boolean;
   }>({});
   
-  // Track previous state to detect new animations needed
-  const prevStateRef = useRef<GameState | null>(null);
-  
-  // Stack tracking - cards added locally but not yet sent to server
-  interface LocalStackCard {
-    card: Card;
-    actionId: string;
-    timestamp: number;
-    wildSuit?: string;
-  }
-  const localStackRef = useRef<LocalStackCard[]>([]);
-  
-  // Optimistic Updates state
-  interface PendingMove {
-    type: 'play' | 'draw' | 'callLastCard' | 'playStack' | 'undoStack';
-    payload: any;
-    actionId: string;
-    timestamp: number;
-    sequence: number;
-  }
-  const pendingMovesRef = useRef<PendingMove[]>([]);
-
-  const applyMoveToState = useCallback((state: GameState, move: PendingMove, playerId: number): GameState => {
-    // Deep clone state to avoid mutations
-    const newState = JSON.parse(JSON.stringify(state)) as GameState;
-    const playerIndex = newState.players.findIndex(p => p.id === playerId);
-    if (playerIndex === -1) return newState;
-
-    let result: any;
-    switch (move.type) {
-      case 'play': {
-        const player = newState.players[playerIndex];
-        const card = player.hand[move.payload.cardIndex];
-        if (!card) return newState;
-
-        // Only stack if you have 2+ cards of same value (single cards go to discard)
-        // Exception: can always add to existing stack
-        const sameValue = player.hand.filter(c => c.value === card.value).length;
-        const isStacking = newState.stack.length > 0 || card.value === 'jack' || 
-          (card.value === 'joker' && player.hand.filter(c => c.value === 'joker').length > 1) || 
-          sameValue > 1;
-
-        if (isStacking && newState.stack.length > 0) {
-          // Adding to existing stack
-          newState.stack.push(card);
-          player.hand.splice(move.payload.cardIndex, 1);
-          return newState;
-        } else if (isStacking) {
-          // Creating new stack (2+ same value or jack/joker)
-          newState.stack.push(card);
-          player.hand.splice(move.payload.cardIndex, 1);
-          return newState;
-        } else {
-          // Direct play to discard - advance turn
-          player.hand.splice(move.payload.cardIndex, 1);
-          newState.discard.push(card);
-          newState.turnIndex = rules.computeNextTurnIndex(newState);
-          newState.skipsPending = 0; // Consume skips
-          return newState;
-        }
-      }
-      case 'draw':
-        result = rules.drawCard(newState, playerIndex);
-        if (result.success) {
-          const nextState = { ...result.state };
-          nextState.turnIndex = rules.computeNextTurnIndex(nextState);
-          nextState.skipsPending = 0; // Consume skips
-          return nextState;
-        }
-        return result.state;
-      case 'playStack':
-        result = rules.playStack(newState, playerIndex, move.payload.wildSuit);
-        if (result.success) {
-          const nextState = { ...result.state };
-          nextState.turnIndex = rules.computeNextTurnIndex(nextState);
-          nextState.skipsPending = 0; // Consume skips
-          return nextState;
-        }
-        return result.state;
-      case 'callLastCard':
-        result = rules.callLastCard(newState, playerIndex);
-        return result.state;
-      case 'undoStack':
-        result = rules.undoStackCard(newState, playerIndex, move.payload.stackIndex);
-        return result.state;
-      default:
-        return newState;
-    }
-  }, []);
-
   const onChange = useCallback(() => {
     setTick(t => t + 1);
   }, []);
 
   // Initialize Pusher connection
   useEffect(() => {
+    let disposed = false;
+    let cleanupListeners: (() => void) | undefined;
     const initPusher = async () => {
       try {
         const client = clientRef.current;
         const initialState = await client.joinGame(config.gameId, config.localPlayerId);
+        if (disposed) return;
+        confirmedStateRef.current = initialState;
+        displayedStateRef.current = initialState;
         setState(initialState);
         setIsConnected(true);
         
@@ -153,7 +98,7 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
             over: updatedState.over, 
             lastActionId: updatedState.lastActionId,
             serverVersion: updatedState.version,
-            pendingCount: pendingMovesRef.current.length
+            pendingCount: moveInFlight.current ? 1 : 0
           });
           
           // STALE UPDATE DETECTION - Ignore old versions
@@ -165,36 +110,18 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
             lastProcessedServerVersion.current = updatedState.version;
           }
           
-          // RECONCILIATION LOGIC
-          if (updatedState.lastActionId) {
-            // Find the index of the move confirmed by the server
-            const confirmedIdx = pendingMovesRef.current.findIndex(m => m.actionId === updatedState.lastActionId);
-            
-            if (confirmedIdx !== -1) {
-              // Remove confirmed move and all moves before it
-              console.log(`[Reconcile] Server confirmed move: ${updatedState.lastActionId}. Clearing ${confirmedIdx + 1} pending moves.`);
-              pendingMovesRef.current = pendingMovesRef.current.slice(confirmedIdx + 1);
-            } else {
-              // Server state might already include some moves - clear all pending since server has authoritative state
-              console.log('[Reconcile] Server state has lastActionId but not in pending - clearing all pending');
-              pendingMovesRef.current = [];
-            }
+          confirmedStateRef.current = updatedState;
+          const confirmedPreviewIndex = pendingPreviewsRef.current.findIndex(
+            preview => preview.actionId === updatedState.lastActionId,
+          );
+          if (confirmedPreviewIndex >= 0) {
+            pendingPreviewsRef.current.splice(0, confirmedPreviewIndex + 1);
           }
-
-          // Apply any remaining pending moves to the server state
-          // Skip playStack since server already handled it
-          let reconciledState = updatedState;
-          const pendingNonStackMoves = pendingMovesRef.current.filter(m => m.type !== 'playStack');
-          
-          if (pendingNonStackMoves.length > 0) {
-            console.log(`[Reconcile] Re-applying ${pendingNonStackMoves.length} pending moves to server state`);
-            pendingNonStackMoves.forEach(move => {
-              console.log(`[Reconcile] Re-applying move: ${move.type} ${move.actionId}`);
-              reconciledState = applyMoveToState(reconciledState, move, config.localPlayerId);
-            });
-          } else {
-            console.log('[Reconcile] No pending moves to re-apply (or playStack skipped)');
-          }
+          const reconciledState = pendingPreviewsRef.current.reduce(
+            (current, preview) => preview.apply(current) ?? current,
+            updatedState,
+          );
+          displayedStateRef.current = reconciledState;
 
           setState(prevState => {
             // If we were in a "Game Over" state and the new state is NOT over,
@@ -237,11 +164,10 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
             return reconciledState;
           });
           
-          setIsPendingMove(pendingMovesRef.current.length > 0);
+          setIsPendingMove(moveInFlight.current || pendingPreviewsRef.current.some(preview => preview.completesTurn));
           
           // Only show toast for new messages (not stale ones from previous game/round)
           if (updatedState.lastActionMessage) {
-            lastActionIdRef.current = updatedState.lastActionId;
             setToastMsg(updatedState.lastActionMessage);
             clearTimeout(toastTimer.current);
             toastTimer.current = setTimeout(() => setToastMsg(null), 1500);
@@ -352,9 +278,9 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
             } catch (e) {
               console.log('[useServerMultiplayerGame] Disconnect error (ignoring):', e);
             }
-            // Navigate with rematch flag to show syncing view
+            // Reopen the new saved table at its permanent URL.
             setTimeout(() => {
-              window.location.href = `/?gameId=${data.newGameId}&playerId=${config.localPlayerId}&rematch=true`;
+              window.location.href = `/game/${encodeURIComponent(data.newGameId!)}`;
             }, 100);
           } else {
             // Rematch declined - navigate to main menu
@@ -379,8 +305,30 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
           toastTimer.current = setTimeout(() => setToastMsg(null), 2000);
         });
 
+        client.emitGameState(initialState);
+
+        // Catch events missed while the subscription was being established.
+        let catchUpInFlight = false;
+        const catchUp = async () => {
+          if (catchUpInFlight || disposed) return;
+          catchUpInFlight = true;
+          try {
+            const latest = await client.syncRequest();
+            if (!disposed && (latest.version ?? 0) > lastProcessedServerVersion.current) {
+              client.emitGameState(latest);
+            }
+          } catch (error) {
+            console.error('Game state catch-up failed:', error);
+          } finally {
+            catchUpInFlight = false;
+          }
+        };
+        void catchUp();
+        const interval = setInterval(catchUp, 1000);
+
         // Cleanup
-        return () => {
+        cleanupListeners = () => {
+          clearInterval(interval);
           unsubscribeState();
           unsubscribeInvalid();
           unsubscribeJoined();
@@ -398,6 +346,8 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
     initPusher();
 
     return () => {
+      disposed = true;
+      cleanupListeners?.();
       clientRef.current?.disconnect();
     };
   }, [config.gameId, config.localPlayerId, onChange]);
@@ -406,194 +356,123 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
   const syncRequest = useCallback(async () => {
     try {
       const syncedState = await clientRef.current.syncRequest();
-      setState(syncedState);
+      clientRef.current.emitGameState(syncedState);
     } catch (error) {
       console.error('Failed to request sync:', error);
       setToastMsg('Failed to sync with server');
     }
   }, []);
 
-  const playCard = useCallback(
-    async (cardIndex: number) => {
-      if (!state) return;
-
+  const queueStackMove = useCallback((
+    actionId: string,
+    move: GameMove,
+    apply: (confirmed: GameState) => GameState | null,
+    completesTurn = false,
+  ) => {
+    showStackPreview(actionId, apply, completesTurn);
+    if (completesTurn) setIsPendingMove(true);
+    const generation = stackQueueGenerationRef.current;
+    stackQueueRef.current = stackQueueRef.current.then(async () => {
+      if (generation !== stackQueueGenerationRef.current) return;
       try {
-        const actionId = `play-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-        const player = state.players.find(p => p.id === config.localPlayerId);
-        const card = player?.hand[cardIndex];
-        const sequence = moveSequence.current++;
-        
-        // Determine if this will be a stacking move BEFORE applying
-        // Only stack if you have 2+ cards of same value (single cards go to discard)
-        const sameValue = player?.hand.filter(c => c.value === card?.value).length ?? 0;
-        const isStacking = state.stack.length > 0 || card?.value === 'jack' || 
-          (card?.value === 'joker' && player?.hand.filter(c => c.value === 'joker').length > 1) || 
-          sameValue > 1;
+        await clientRef.current.sendMove(move);
+      } catch (error) {
+        stackQueueGenerationRef.current++;
+        pendingPreviewsRef.current = [];
+        if (confirmedStateRef.current) renderPending(confirmedStateRef.current);
+        setToastMsg(error instanceof Error ? error.message : 'Stack move failed');
+        await syncRequest();
+      } finally {
+        clearStackPreview(actionId);
+        if (pendingPreviewsRef.current.length === 0) setIsPendingMove(false);
+      }
+    });
+  }, [showStackPreview, clearStackPreview, renderPending, syncRequest]);
 
-        const move: PendingMove = { 
-          type: 'play', 
-          payload: { cardIndex }, 
-          actionId,
-          timestamp: Date.now(),
-          sequence,
-        };
-
-        // Apply the move optimistically
-        setState(prevState => {
-          if (!prevState) return prevState;
-          
-          const newState = applyMoveToState(prevState, move, config.localPlayerId);
-          const wasStacking = newState.stack.length > prevState.stack.length;
-          
-          if (wasStacking) {
-            // Track stacking card locally - will be sent when playStack is called
-            console.log('[Stacking] Card added to local stack');
-          } else {
-            // Non-stacking: add to pending moves queue for reconciliation
-            pendingMovesRef.current.push(move);
-          }
-          
-          return newState;
-        });
-
-        // Only send to server if NOT stacking
-        if (!isStacking) {
-          setIsPendingMove(true);
-          
-          const networkMove = {
-            gameId: config.gameId,
-            playerId: config.localPlayerId,
-            moveType: 'play' as const,
-            payload: { cardIndex },
-            timestamp: Date.now(),
-            clientSequence: sequence,
-            actionId,
-          };
-
-          await clientRef.current.sendMove(networkMove);
-          console.log('[PlayCard] Move sent, waiting for server sync');
-        } else {
-          console.log('[PlayCard] Stacking move - will send with stack');
-        }
+  const playCard = useCallback(
+    async (cardIndex: number, clickedCardId?: string) => {
+      const displayed = displayedStateRef.current ?? state;
+      const hand = displayed?.players.find(player => player.id === config.localPlayerId)?.hand;
+      // A second click can arrive before React redraws the hand. In an active
+      // stack, the card now occupying that position is the intended next card.
+      const staleCardClick = clickedCardId && !hand?.some(card => card.id === clickedCardId);
+      const cardId = staleCardClick && displayed?.stack.length
+        ? hand?.[cardIndex]?.id
+        : clickedCardId ?? hand?.[cardIndex]?.id;
+      if (!displayed || !cardId || moveInFlight.current) return;
+      const prediction = previewCardPlay(displayed, config.localPlayerId, cardId);
+      if (!prediction) return;
+      const actionId = `play-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      const move: GameMove = {
+        gameId: config.gameId, playerId: config.localPlayerId,
+        moveType: 'play', payload: { cardId }, timestamp: Date.now(),
+        clientSequence: moveSequence.current++, actionId,
+      };
+      const apply = (confirmed: GameState) => previewCardPlay(confirmed, config.localPlayerId, cardId)?.state ?? null;
+      if (prediction.stacks) {
+        queueStackMove(actionId, move, apply);
+        return;
+      }
+      if (pendingPreviewsRef.current.length > 0) return;
+      moveInFlight.current = true;
+      setIsPendingMove(true);
+      showStackPreview(actionId, apply);
+      try {
+        await clientRef.current.sendMove(move);
       } catch (error) {
         console.error('Failed to send move:', error);
-        setToastMsg('Sync error - please try again');
-        syncRequest();
+        setToastMsg(error instanceof Error ? error.message : 'Move failed');
+        clearStackPreview(actionId);
+        await syncRequest();
+      } finally {
+        clearStackPreview(actionId);
+        moveInFlight.current = false;
+        setIsPendingMove(false);
       }
     },
-    [state, config.gameId, config.localPlayerId, applyMoveToState, syncRequest],
+    [state, config.gameId, config.localPlayerId, queueStackMove, showStackPreview, clearStackPreview, syncRequest],
   );
 
-  const playStack = useCallback(async () => {
-    if (!state || state.stack.length === 0) return;
-
-    console.log('[PlayStack] Attempting to play stack', { 
-      stackLength: state.stack.length, 
-      stack: state.stack.map(c => c.id),
-      wildSuit: state.wildSuit 
-    });
-
-    try {
-      const actionId = `playStack-${Date.now()}`;
-      const sequence = moveSequence.current++;
-      
-      // Determine if we need a wildSuit (if any card in stack is Jack or Joker)
-      let wildSuit = state.wildSuit;
-      if (!wildSuit && state.stack.some(c => c.value === 'jack' || c.value === 'joker')) {
-        wildSuit = 'hearts'; // Default to hearts if not set
-      }
-
-      const move: PendingMove = { 
-        type: 'playStack', 
-        payload: { wildSuit }, 
-        actionId,
-        timestamp: Date.now(),
-        sequence,
-      };
-
-      // Optimistically update local state
-      setState(prevState => {
-        if (!prevState) return prevState;
-        const newState = applyMoveToState(prevState, move, config.localPlayerId);
-        pendingMovesRef.current.push(move);
-        return newState;
-      });
-
-      setIsPendingMove(true);
-
-      const networkMove = {
-        gameId: config.gameId,
-        playerId: config.localPlayerId,
-        moveType: 'playStack' as const,
-        payload: { 
-          cards: state.stack.map(c => ({ suit: c.suit, value: c.value, id: c.id })),
-          wildSuit: wildSuit 
-        },
-        timestamp: Date.now(),
-        clientSequence: sequence,
-        actionId,
-      };
-
-      console.log('[PlayStack] FINAL payload being sent:', JSON.stringify(networkMove.payload));
-      console.log('[PlayStack] state.stack at send time:', JSON.stringify(state.stack.map(c => c.id)));
-      await clientRef.current.sendMove(networkMove);
-      console.log('[PlayStack] Success');
-    } catch (error: any) {
-      console.error('[PlayStack] Failed:', error.message);
-      setToastMsg(error.message || 'Failed to sync stack');
-      syncRequest();
-    }
-  }, [state, config.gameId, config.localPlayerId, applyMoveToState, syncRequest]);
+  const playStack = useCallback(() => {
+    const displayed = displayedStateRef.current ?? state;
+    if (!displayed || displayed.stack.length === 0 || moveInFlight.current || isPendingMove) return;
+    const actionId = `playStack-${Date.now()}`;
+    const wildSuit = displayed.wildSuit ||
+      (displayed.stack.some(card => card.value === 'jack' || card.value === 'joker') ? 'hearts' : null);
+    queueStackMove(actionId, {
+      gameId: config.gameId, playerId: config.localPlayerId,
+      moveType: 'playStack', payload: { wildSuit }, timestamp: Date.now(),
+      clientSequence: moveSequence.current++, actionId,
+    }, confirmed => previewStackCommit(confirmed, config.localPlayerId), true);
+    setAnimTriggers({ stackPlayed: true });
+  }, [state, isPendingMove, config.gameId, config.localPlayerId, queueStackMove]);
 
 
-  const undoStackCard = useCallback(async (stackIndex: number) => {
-    if (!state) return;
-    if (stackIndex < 0 || stackIndex >= state.stack.length) {
+  const undoStackCard = useCallback((stackIndex: number, clickedCardId?: string) => {
+    const displayed = displayedStateRef.current ?? state;
+    if (!displayed || moveInFlight.current || isPendingMove) return;
+    const cardId = clickedCardId ?? displayed.stack[stackIndex]?.id;
+    if (!cardId) {
       setToastMsg('Invalid stack index');
       return;
     }
-
     const actionId = `undo-${Date.now()}`;
-    const move: PendingMove = { 
-      type: 'undoStack', 
-      payload: { stackIndex }, 
-      actionId,
-      timestamp: Date.now(),
-      sequence: moveSequence.current++,
-    };
-
-    setState(prevState => {
-      if (!prevState) return prevState;
-      return applyMoveToState(prevState, move, config.localPlayerId);
-    });
-  }, [state, config.localPlayerId, applyMoveToState]);
+    queueStackMove(actionId, {
+      gameId: config.gameId, playerId: config.localPlayerId,
+      moveType: 'undoStack', payload: { cardId }, timestamp: Date.now(),
+      clientSequence: moveSequence.current++, actionId,
+    }, confirmed => previewStackUndo(confirmed, config.localPlayerId, cardId));
+  }, [state, isPendingMove, config.gameId, config.localPlayerId, queueStackMove]);
 
 
 
   const drawCard = useCallback(async () => {
-    if (!state) return;
-
+    if (!state || moveInFlight.current || pendingPreviewsRef.current.length > 0) return;
+    moveInFlight.current = true;
+    setIsPendingMove(true);
     try {
       const actionId = `draw-${Date.now()}`;
       const sequence = moveSequence.current++;
-      const move: PendingMove = { 
-        type: 'draw', 
-        payload: {}, 
-        actionId,
-        timestamp: Date.now(),
-        sequence,
-      };
-
-      // Optimistically update local state
-      setState(prevState => {
-        if (!prevState) return prevState;
-        const newState = applyMoveToState(prevState, move, config.localPlayerId);
-        pendingMovesRef.current.push(move);
-        return newState;
-      });
-
-      setIsPendingMove(true);
-      
       const networkMove = {
         gameId: config.gameId,
         playerId: config.localPlayerId,
@@ -607,52 +486,41 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
       await clientRef.current.sendMove(networkMove);
     } catch (error) {
       console.error('Failed to send move:', error);
-      setToastMsg('Failed to draw card');
-      syncRequest();
+      setToastMsg(error instanceof Error ? error.message : 'Failed to draw card');
+      await syncRequest();
+    } finally {
+      moveInFlight.current = false;
+      setIsPendingMove(false);
     }
-  }, [state, config.gameId, config.localPlayerId, applyMoveToState, syncRequest]);
+  }, [state, config.gameId, config.localPlayerId, syncRequest]);
 
   const callLastCard = useCallback(async () => {
-    if (!state) return;
-
+    if (!state || moveInFlight.current || pendingPreviewsRef.current.length > 0) return;
+    moveInFlight.current = true;
+    setIsPendingMove(true);
     try {
       const actionId = `call-${Date.now()}`;
       const sequence = moveSequence.current++;
-      const move: PendingMove = { 
-        type: 'callLastCard', 
-        payload: {}, 
-        actionId,
-        timestamp: Date.now(),
-        sequence,
-      };
-
-      // Optimistically update local state
-      setState(prevState => {
-        if (!prevState) return prevState;
-        const newState = applyMoveToState(prevState, move, config.localPlayerId);
-        pendingMovesRef.current.push(move);
-        return newState;
-      });
-
-      setIsPendingMove(true);
-      
       const networkMove = {
         gameId: config.gameId,
         playerId: config.localPlayerId,
         moveType: 'callLastCard' as const,
         payload: {},
         timestamp: Date.now(),
-        clientSequence: moveSequence.current++,
+        clientSequence: sequence,
         actionId,
       };
 
       await clientRef.current.sendMove(networkMove);
     } catch (error) {
       console.error('Failed to send move:', error);
-      setToastMsg('Failed to call Last Card');
-      syncRequest();
+      setToastMsg(error instanceof Error ? error.message : 'Failed to call Last Card');
+      await syncRequest();
+    } finally {
+      moveInFlight.current = false;
+      setIsPendingMove(false);
     }
-  }, [state, config.gameId, config.localPlayerId, applyMoveToState, syncRequest]);
+  }, [state, config.gameId, config.localPlayerId, syncRequest]);
 
   const rotateHand = useCallback((d: number) => {
     setState(prevState => {
@@ -748,7 +616,7 @@ export function useServerMultiplayerGame(config: ServerMultiplayerGameConfig) {
         pendingRematchGameId.current = response.newGameId;
         // Direct navigate with the game ID
         setTimeout(() => {
-          window.location.href = `/?gameId=${response.newGameId}&playerId=${config.localPlayerId}&rematch=true`;
+          window.location.href = `/game/${encodeURIComponent(response.newGameId!)}`;
         }, 500);
       } else {
         // Fallback: navigate to main which checks active sessions

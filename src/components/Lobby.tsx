@@ -12,7 +12,7 @@ import { Avatar, AvatarFallback, AvatarImage } from './ui/avatar';
 import { FeedbackModal } from './FeedbackModal';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/hooks/useAuth';
-import { ServerLobby, createLobby, joinLobby } from '@/services/lobbyClient';
+import { ServerLobby, createLobby, getLobby, joinLobby } from '@/services/lobbyClient';
 import { Hash, PlayCircle, Users, Trophy, Settings, User, LogOut, Loader2, Swords } from 'lucide-react';
 import Pusher from 'pusher-js';
 import { useState, useEffect } from 'react';
@@ -381,7 +381,9 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
       
       channel.bind('lobby-update', (updatedLobby: ServerLobby) => {
         console.log('[Lobby] Received update via Pusher. Status:', updatedLobby.status, 'GameId:', updatedLobby.gameId);
-        setLobby(updatedLobby);
+        setLobby(current => current?.id === updatedLobby.id && current.status === 'active' && updatedLobby.status === 'waiting'
+          ? current
+          : updatedLobby);
       });
 
       return () => {
@@ -390,6 +392,39 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
       };
     }
   }, [lobby?.id, pusher]);
+
+  useEffect(() => () => pusher.disconnect(), [pusher]);
+
+  useEffect(() => {
+    if (!lobby?.id || lobby.status !== 'waiting') return;
+    const lobbyId = lobby.id;
+    let cancelled = false;
+    let inFlight = false;
+
+    const refreshLobby = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const latest = await getLobby(lobbyId);
+        if (!cancelled) {
+          setLobby(current => current?.id === lobbyId && current.status === 'active' && latest.status === 'waiting'
+            ? current
+            : latest);
+        }
+      } catch (error) {
+        console.error('[Lobby] Failed to refresh waiting room:', error);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void refreshLobby();
+    const interval = setInterval(refreshLobby, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [lobby?.id, lobby?.status]);
 
   // Redirect to game when lobby becomes active
   useEffect(() => {
@@ -458,83 +493,6 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
       } else {
         setError(err instanceof Error ? err.message : 'Failed to join lobby');
       }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleToggleReady = async () => {
-    if (!lobby || !user) return;
-    const myPlayer = lobby.players.find(p => p.id === user.id);
-    if (!myPlayer) return;
-    
-    const token = localStorage.getItem('token');
-    if (!token) {
-      setError('You must be logged in');
-      return;
-    }
-    
-    try {
-      const response = await fetch(`${import.meta.env.VITE_SERVER_URL || 'http://localhost:3001'}/api/lobbies/${lobby.id}/ready`, {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({ isReady: !myPlayer.isReady })
-      });
-      if (!response.ok) {
-        if (response.status === 401) {
-          setError('Session expired. Please logout and login again.');
-          localStorage.removeItem('token');
-        } else {
-          throw new Error('Failed to update ready state');
-        }
-      }
-      // On success, we expect a Pusher update, but for better responsiveness, 
-      // some apps might update local state here too. 
-      // We rely on Pusher for consistency across all clients.
-    } catch (err) {
-      setError('Failed to update ready state');
-    }
-  };
-
-  const handleStartGame = async () => {
-    if (!lobby || !user) return;
-    setLoading(true);
-    try {
-      const token = localStorage.getItem('token');
-      if (!token) {
-        setError('You must be logged in');
-        setLoading(false);
-        return;
-      }
-      const response = await fetch(`${import.meta.env.VITE_SERVER_URL || 'http://localhost:3001'}/api/lobbies/${lobby.id}/start`, {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-      });
-
-      if (!response.ok) {
-        if (response.status === 401) {
-          setError('Session expired. Please logout and login again.');
-          localStorage.removeItem('token');
-        } else {
-          const data = await response.json();
-          throw new Error(data.error || 'Failed to start game');
-        }
-      } else {
-        // Fallback for host: if Pusher is slow, transition manually using the response
-        const data = await response.json();
-        console.log('[Lobby] Game started successfully by host, manual transition fallback');
-        if (data.gameId) {
-          onGameStart(data.gameId, user.id);
-        }
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to start game');
     } finally {
       setLoading(false);
     }
@@ -631,9 +589,6 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
   }
 
   // Lobby room view
-  const myPlayer = lobby.players.find(p => p.id === user?.id);
-  const isHost = lobby.hostId === user?.id;
-  const canStart = lobby.players.length >= 2 && lobby.players.every(p => p.isReady);
   const shareLink = `${window.location.origin}/join/${lobby.joinCode}`;
 
   return (
@@ -644,7 +599,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
       <div className="w-full max-w-md bg-white/5 border border-white/10 rounded-[32px] md:rounded-[40px] p-4 md:p-8 backdrop-blur-xl shadow-2xl relative animate-in fade-in zoom-in-95 duration-700 mx-3 md:mx-0">
         <div className="absolute -top-5 md:-top-6 left-1/2 -translate-x-1/2 flex flex-col items-center">
-          <div className="bg-gold text-[#0a0f1a] px-4 md:px-5 py-1 md:py-1.5 rounded-full text-[9px] md:text-[10px] font-black uppercase tracking-[3px] shadow-xl">Room Active</div>
+          <div className="bg-gold text-[#0a0f1a] px-4 md:px-5 py-1 md:py-1.5 rounded-full text-[9px] md:text-[10px] font-black uppercase tracking-[3px] shadow-xl">Waiting for Players</div>
           <h2 className="text-3xl md:text-4xl text-white font-mono mt-3 md:mt-4 tracking-[0.4em] drop-shadow-[0_0_15px_rgba(255,255,255,0.2)]">{lobby.joinCode}</h2>
         </div>
 
@@ -668,9 +623,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                     )}
                   </div>
                 </div>
-                <div className={`text-[8px] md:text-[9px] font-black uppercase tracking-widest ${player.isReady ? 'text-emerald-400' : 'text-white/20'}`}>
-                  {player.isReady ? 'Ready' : 'Waiting'}
-                </div>
+                <div className="text-[8px] md:text-[9px] font-black uppercase tracking-widest text-emerald-400">Joined</div>
               </div>
             ))}
             
@@ -708,26 +661,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
         {/* Actions */}
         <div className="space-y-2 md:space-y-3">
-          <button
-            onClick={handleToggleReady}
-            className={`w-full py-3 md:py-4 rounded-xl md:rounded-2xl font-display text-base md:text-lg tracking-widest uppercase transition-all shadow-xl ${
-              myPlayer?.isReady 
-                ? 'bg-red-500/10 border border-red-500/30 text-red-400 hover:bg-red-500/20' 
-                : 'bg-emerald-500 text-[#0a0f1a] shadow-[0_0_30px_rgba(16,185,129,0.3)] hover:scale-[1.01] active:scale-95'
-            }`}
-          >
-            {myPlayer?.isReady ? 'Stand Down' : 'Ready Up'}
-          </button>
-
-          {isHost && (
-            <button
-              onClick={handleStartGame}
-              disabled={!canStart || loading}
-              className="w-full bg-gold text-[#0a0f1a] disabled:opacity-20 disabled:grayscale font-display text-base md:text-lg py-3 md:py-4 rounded-xl md:rounded-2xl shadow-[0_0_30px_rgba(255,215,0,0.2)] uppercase tracking-widest hover:scale-[1.01] transition-all active:scale-95"
-            >
-              {loading ? <Loader2 className="animate-spin mx-auto" /> : 'Launch Match'}
-            </button>
-          )}
+          <p className="text-center text-white/50 text-xs">Match starts automatically when {lobby.maxPlayers} players have joined.</p>
 
           <button
             onClick={async () => {
